@@ -1,6 +1,6 @@
 $ErrorActionPreference = 'Stop'
 $manifest = Join-Path $PSScriptRoot 'SHA256SUMS.txt'
-foreach ($line in Get-Content -LiteralPath $manifest) {
+foreach ($line in Get-Content -LiteralPath $manifest -Encoding UTF8) {
     if ($line -notmatch '^([0-9a-fA-F]{64})  (.+)$') { throw "Invalid checksum line: $line" }
     $expected = $Matches[1].ToLowerInvariant()
     $name = $Matches[2]
