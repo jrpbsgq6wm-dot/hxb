@@ -1,0 +1,127 @@
+24001千兆网问题修改说明：
+    复旦微提供的内核源码部分不包含YT8531SH的驱动，所以系统启动后默认使用的是通用的PHY芯片的驱动，导致YT8531 的 RGMII 延时配置没有被正确初始化，导致千兆模式下的数据收发时序错乱。
+    YT8531支持RGMII接口，但在高速（千兆）通信时，对时钟信号的延时（TX/RX Delay）敏感。修改驱动在初始化时通过MDIO总线写入PHY的内部寄存器，配置延时参数，以确保数据能稳定收发。
+
+修改记录：
+    内核修改PHY部分源码驱动，添加简易YT8531SH驱动代码
+    修改设备树以太网节点属性，匹配YT8531SH驱动
+
+PHY驱动源码修改
+    内核驱动路径/driver/net/phy/motorcomm.c 
+    在宏定义处增加：
+        #define PHY_ID_YT8531                 0x4f51e91b
+
+        #define YT8531_EXT_REG_ADDR           0x1E
+        #define YT8531_EXT_REG_DATA           0x1F
+        #define YT8531_EXT_RGMII_CONFIG1      0xA003
+
+        #define YT8531_TX_DELAY_SHIFT         0
+        #define YT8531_RX_DELAY_SHIFT         10
+        #define YT8531_TX_DELAY_MASK          (0xF << YT8531_TX_DELAY_SHIFT)
+        #define YT8531_RX_DELAY_MASK          (0xF << YT8531_RX_DELAY_SHIFT)
+
+    新增初始化函数
+        static int yt8531_config_init(struct phy_device *phydev)
+        {
+            struct device_node *of_node;
+            u32 tx_delay = 0;
+            u32 rx_delay = 0;
+            int value;
+            int ret;
+
+            of_node = phydev->mdio.dev.of_node;
+
+            if (of_node) {
+                of_property_read_u32(of_node, "phy-tx-delay", &tx_delay);
+                of_property_read_u32(of_node, "phy-rx-delay", &rx_delay);
+            }
+
+            if (tx_delay > 0xF)
+                tx_delay = 0xF;
+
+            if (rx_delay > 0xF)
+                rx_delay = 0xF;
+
+            /* 读取 YT8531 扩展 RGMII 配置寄存器 */
+            ret = phy_write(phydev, YT8531_EXT_REG_ADDR,
+                    YT8531_EXT_RGMII_CONFIG1);
+            if (ret < 0)
+                return ret;
+
+            value = phy_read(phydev, YT8531_EXT_REG_DATA);
+            if (value < 0)
+                return value;
+
+            /* 清除原来的 TX/RX 延时配置 */
+            value &= ~(YT8531_TX_DELAY_MASK | YT8531_RX_DELAY_MASK);
+
+            /* 写入新的 TX/RX 延时 */
+            value |= (tx_delay << YT8531_TX_DELAY_SHIFT);
+            value |= (rx_delay << YT8531_RX_DELAY_SHIFT);
+
+            ret = phy_write(phydev, YT8531_EXT_REG_ADDR,
+                    YT8531_EXT_RGMII_CONFIG1);
+            if (ret < 0)
+                return ret;
+
+            ret = phy_write(phydev, YT8531_EXT_REG_DATA, value);
+            if (ret < 0)
+                return ret;
+
+            return 0;
+        }
+
+        在 motorcomm_driver[] 中增加 YT8531
+        {
+            .phy_id		= PHY_ID_YT8531,
+            .name		= "YT8531 Gigabit Ethernet",
+            .phy_id_mask	= 0xffffffff,
+            .features	= PHY_GBIT_FEATURES,
+            .config_init	= &yt8531_config_init,
+            .config_aneg	= &genphy_config_aneg,
+            .read_status	= &genphy_read_status,
+            .suspend	= genphy_suspend,
+            .resume		= genphy_resume,
+	    }
+
+        在 motorcomm_tbl[] 中增加 ID
+        static struct mdio_device_id __maybe_unused motorcomm_tbl[] = {
+            { 0x00000128, 0x001fffff },
+            { 0x0000011a, 0x001fffff },
+            { PHY_ID_YT8531, 0xffffffff },
+            { }
+        };
+
+设备树节点修改属性匹配
+    ethernet@e0049000 {
+    compatible = "fmsh,fmql-gmac", "snps,dwmac-3.70a", "snps,dwmac";
+    reg = <0xe0049000 0x2000>;
+    reg-names = "stmmaceth";
+    interrupts = <0x0 0x28 0x0>;
+    interrupt-names = "macirq";
+    mac-address = [00 01 02 03 04 05];
+    clocks = <0x1 0x18 0x1 0x16 0x1 0xe 0x1 0x14>;
+    clock-names = "stmmaceth", "pclk", "fmql-gmac-tx", "fmql-gmac-rx";
+    phy-mode = "rgmii-id";
+    fmsh,gmac-number = <0x1>;
+    snps,multicast-filter-bins = <0x100>;
+    snps,perfect-filter-entries = <0x80>;
+    status = "okay";
+    phy-handle = <0xb>;
+    linux,phandle = <0x1b>;
+    phandle = <0x1b>;
+        mdio@0 {
+            compatible = "snps,dwmac-mdio";
+            #address-cells = <0x1>;
+            #size-cells = <0x0>;
+
+            eth-phy@1 {
+                reg = <1>;
+                compatible = "ethernet-phy-id4f51.e91b";    //添加驱动匹配YT8531 ID属性
+                phy-tx-delay = <15>;                        //PHY发送延时
+                phy-rx-delay = <0>;                         //PHY接收延时
+                linux,phandle = <0xb>;
+                phandle = <0xb>;
+            };
+        };
+    };
