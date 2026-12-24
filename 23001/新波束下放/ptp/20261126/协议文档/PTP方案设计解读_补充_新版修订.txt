@@ -1,0 +1,349 @@
+PTP 方案设计解读补充 新版 1009 接口
+
+一、本文目的
+
+本文将原有 PTP 方案记录统一到当前 FPGA 1009 版实际寄存器和 PS 驱动实现。
+
+当前有效依据：
+
+    1. PTP同步寄存器_实现ToD_PHC接口_1009.xlsx
+    2. 工作表“PTP控制寄存器的实现”
+    3. 工作表“RX寄存器”
+    4. 工作表“TX寄存器”
+    5. 工作表“记录格式与流程”
+    6. 当前 system.dts
+    7. ptp20261125/pl-ptp-driver
+
+早期文档中的 200 MHz、旧 CTRL 寄存器和中断描述属于历史方案，不能直接用于当前驱动。
+
+二、当前系统结构
+
+正常以太网通路：
+
+    外部 PHY
+        ↓
+    GMII-to-RGMII
+        ↓
+    PS GMAC
+        ↓
+    Linux 网络协议栈
+        ↓
+    eth0
+
+PL 监听通路：
+
+    GMII 信号
+        ↓
+    PL PTP 监听逻辑
+        ↓
+    PTP 报文识别
+        ↓
+    SFD 时间点捕获
+        ↓
+    RX/TX 时间戳 FIFO
+        ↓
+    PS pl_ptp 驱动
+        ↓
+    /dev/pl-ptp 和 /dev/ptpX
+
+PL 监听逻辑不应改变 PS GMAC 的正常数据通路。
+
+当前 system.dts 的网口使用 fmsh,fmql-gmac，Linux 侧平台驱动为 fmql-dwmac，底层通用驱动为 stmmac，不是 macb。
+
+三、PL 与 PS 的职责
+
+PL 负责：
+
+    1. 监听 GMII 信号。
+    2. 识别 PTP 报文。
+    3. 在规定的 SFD 时间点捕获时间。
+    4. 生成 RX/TX 时间戳记录。
+    5. 维护 PTP/TAI 时间。
+    6. 执行粗调和微调。
+    7. 提供 GPS/TOD 输入状态。
+    8. 提供 PPS 状态。
+
+PS 驱动负责：
+
+    1. 通过设备树映射 AXI-Lite 资源。
+    2. 校验 PL 模块身份和版本。
+    3. 读取 RX/TX FIFO。
+    4. 注册 /dev/pl-ptp。
+    5. 注册 Linux PHC /dev/ptpX。
+    6. 调用 ToD 快照接口。
+    7. 提交粗调和微调。
+    8. 切换 PTP/GPS 时间源。
+    9. 为后续 stmmac 时间戳对接提供接口。
+
+ptp4l 负责 PTP 协议报文处理和伺服算法。当前 pl_ptp 字符设备本身还不能让原版 ptp4l 直接取得 eth0 的硬件收发时间戳。
+
+四、AXI-Lite 地址
+
+    RX FIFO：0x43C40000
+    TX FIFO：0x43C50000
+    CTRL：   0x43C60000
+
+设备树使用：
+
+    compatible = "fmsh,pl-ptp";
+
+    reg-names = "rx", "tx", "ctrl";
+
+当前 system.dts 尚未包含 PTP 节点，必须把 pl-ptp-driver/system-ptp-node.dtsi 中的节点复制到 amba@0 内部。
+
+只有 bitstream 实际实现三个地址段时，才能配置三段 reg。旧版只有 RX/TX 的 bitstream 不能配置 ctrl。
+
+五、RX/TX FIFO 记录
+
+RX 和 TX FIFO 的寄存器结构相同，区别只在基地址。
+
+RX：
+
+    DEVICE_ID：0x43C40000，固定 0x52585031
+    STATUS：   0x43C40004
+    WORD0~7：  0x43C40008~0x43C40024
+    POP：      0x43C40028
+
+TX：
+
+    DEVICE_ID：0x43C50000，固定 0x54585031
+    STATUS：   0x43C50004
+    WORD0~7：  0x43C50008~0x43C50024
+    POP：      0x43C50028
+
+STATUS：
+
+    bit0：record_ready
+    bit1：fifo_empty
+    bit2：fifo_full
+    bit3：fifo_overflow
+
+读取流程：
+
+    1. 读取 STATUS。
+    2. 判断 bit0 是否为 1。
+    3. 读取 WORD0 到 WORD7。
+    4. 驱动组合完整 252 bit 记录。
+    5. 写 POP = 1。
+    6. 再次读取 STATUS。
+
+未读完 8 个 WORD 之前不能写 POP。
+
+六、252 bit 记录格式
+
+    record[251:172]：timestamp，80 bit
+    record[171:92]： sourcePortIdentity，80 bit
+    record[91:28]：  correctionField，64 bit
+    record[27:12]：  sequenceId，16 bit
+    record[11:4]：    domainNumber，8 bit
+    record[3:0]：     messageType，4 bit
+
+timestamp 格式：
+
+    timestamp[79:32]：seconds，48 bit
+    timestamp[31:0]： nanoseconds，32 bit
+
+常见 messageType：
+
+    0：Sync
+    1：Delay_Req
+    2：Pdelay_Req
+    3：Pdelay_Resp
+    8：Follow_Up
+    9：Delay_Resp
+
+sequenceId、domainNumber 和 sourcePortIdentity 用于将 FIFO 时间戳与 PTP 报文对应起来。
+
+通常：
+
+    RX 时间戳可作为 T2。
+    TX 时间戳可作为 T3。
+    T1 和 T4 来自 PTP 报文内容或对端 Follow_Up/Delay_Resp。
+
+七、1009 版 CTRL 寄存器
+
+CTRL DEVICE_ID：
+
+    0x00：0x50545031，ASCII 为 PTP1。
+
+VERSION：
+
+    0x04：0x00010000。
+
+CAPABILITY：
+
+    0x08：0x0000003F。
+
+    bit0：时间源选择
+    bit1：PTP 粗调
+    bit2：PTP 微调
+    bit3：时间快照
+    bit4：GPS/TOD 输入
+    bit5：PPS 状态读取
+
+STATUS：
+
+    0x0C bit0：time_valid
+    0x0C bit1：gps_valid
+    0x0C bit2：pps_locked
+    0x0C bit3：time_adjust_busy
+    0x0C bit4：device_master
+
+TIME_MODE_CTRL：
+
+    0x10 bit0 = 0：选择 PTP 从端时间源
+    0x10 bit0 = 1：选择 GPS/TOD 主端时间源
+
+当前 CTRL 不使用中断。0x14 为保留寄存器，读回 0，写入无效。
+
+八、GPS/TOD 流程
+
+GPS/TOD 秒寄存器：
+
+    0x18[15:8]：tai_utc_offset
+    0x1C：       GPS_TOD_SEC_L
+    0x20[15:0]： GPS_TOD_SEC_H
+    0x18 bit0：  gps_tod_valid 提交脉冲
+
+提交顺序：
+
+    1. 写 TAI-UTC 偏移。
+    2. 写 GPS_TOD_SEC_L。
+    3. 写 GPS_TOD_SEC_H。
+    4. 写 0x18 bit0 提交。
+
+GPS_TOD_SEC 必须是当前 PPS 对应的 UTC 秒。0x24 的 TOD_NSEC 当前未实现，读回 0，写入无效。
+
+PL 收到 GPS/TOD 提交后，将 UTC 秒加上 TAI-UTC 偏移形成内部 PTP/TAI 秒，并根据本地 PPS继续递增。
+
+九、PTP 时间快照流程
+
+新版快照寄存器：
+
+    0x28 bit0：TIME_SNAPSHOT 请求
+    0x40 bit3：snapshot_pending
+    0x44：PTP_SEC_L
+    0x48[15:0]：PTP_SEC_H
+    0x4C：PTP_NSEC
+
+读取流程：
+
+    1. 读取 STATUS.bit0，确认 time_valid=1。
+    2. 写 0x28 bit0 = 1。
+    3. 等待 0x40 bit3 清零。
+    4. 读取 0x44、0x48、0x4C。
+    5. 检查纳秒值小于 1000000000。
+
+0x44、0x48、0x4C 表示最近一次完成快照的 PTP/TAI 时间，不应在 snapshot_pending=1 时组合读取。
+
+十、时间粗调
+
+粗调寄存器：
+
+    0x2C：NSEC_OFFSET
+        bit31：符号，0 加、1 减
+        bit30:0：纳秒绝对值
+
+    0x30：SEC_OFFSET_L
+
+    0x34：SEC_OFFSET_H
+        bit15：符号
+        bit14:0：秒绝对值高位
+
+    0x3C bit0：提交粗调
+
+PS 先写偏移影子寄存器，再写提交位。驱动将 Linux adjtime 的有符号纳秒值拆成秒和纳秒后提交。
+
+十一、时间微调
+
+    0x38：FINE_RATE_NS_PER_SEC
+    0x3C bit1：提交微调
+
+0x38 是 32 位二补码，单位为 ns/s：
+
+    正值：本地时间加速。
+    负值：本地时间减速。
+
+Linux PHC 的 scaled_ppm 由驱动换算为 ns/s。ptp4l 传给 adjfine 的值已经是频率误差，驱动不应再次乘 PTP 发包速率。
+
+只有当输入值明确是每包累计漂移时，才使用：
+
+    每秒微调量 = 每包漂移量 × 每秒包数
+
+当前驱动调试程序支持：
+
+    --rate-from-packet NS_PER_PACKET PACKETS_PER_SEC
+
+十二、settime64 的限制
+
+新版 CTRL 没有通用的绝对 PTP 时间装载寄存器。
+
+因此驱动 settime64 的流程是：
+
+    1. 读取当前有效 PTP/TAI 时间。
+    2. 计算目标时间与当前时间的差值。
+    3. 将差值通过粗调寄存器提交。
+
+如果 time_valid=0，驱动无法从无效时钟计算粗调量。需要 PL 明确 PTP 模式上电初值和 time_valid 置位条件。
+
+GPS 模式下，驱动不允许使用 adjtime、adjfine 和 settime64。
+
+十三、当前 PS 驱动验证
+
+板卡端：
+
+    insmod pl_ptp.ko
+    dmesg | grep -i pl-ptp
+    ls -l /dev/pl-ptp /dev/ptp*
+
+查看状态：
+
+    ./pl-ptp-dump --ctrl-status
+
+切换 PTP：
+
+    ./pl-ptp-dump --mode ptp
+
+读取时间：
+
+    ./pl-ptp-dump --get-time
+    sleep 1
+    ./pl-ptp-dump --get-time
+
+测试粗调：
+
+    ./pl-ptp-dump --adj-time 1000000
+    ./pl-ptp-dump --adj-time -1000000
+
+测试微调：
+
+    ./pl-ptp-dump --rate-ns-per-sec 1000
+    ./pl-ptp-dump --ctrl-status
+    ./pl-ptp-dump --rate-ns-per-sec 0
+
+读取 FIFO：
+
+    ./pl-ptp-dump
+
+十四、当前缺口
+
+当前材料中没有 bitstream 或 XSA，无法仅凭 PS 文件确认 CTRL 是否真的存在。必须由 FPGA 工程师确认：
+
+    1. RX、TX、CTRL 三段地址确实存在。
+    2. CTRL DEVICE_ID/VERSION/CAPABILITY 返回值正确。
+    3. RX/TX FIFO 时间戳和 CTRL 快照是否共用同一时间基准。
+    4. time_valid 如何在 PTP 模式首次置位。
+    5. 粗调和微调完成状态如何可靠确认。
+
+当前 pl_ptp 驱动可以验证 PL FIFO 和 PHC，但还不能让 ptp4l 直接使用 FIFO 时间戳。
+
+后续需要修改 fmql-dwmac/stmmac：
+
+    1. 实现硬件时间戳能力报告。
+    2. 将 RX FIFO 记录与 RX skb 匹配。
+    3. 将 TX FIFO 记录与 TX skb 匹配。
+    4. 向网络协议栈返回 RX 硬件时间戳。
+    5. 将 TX 时间戳写入 socket error queue。
+    6. 用 ethtool -T eth0 和 ptp4l -H 验证完整链路。
+
+

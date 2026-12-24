@@ -1,0 +1,18 @@
+--- a/drivers/net/ethernet/stmicro/stmmac/dwmac-fmql.c
++++ b/drivers/net/ethernet/stmicro/stmmac/dwmac-fmql.c
+@@ -133,6 +133,15 @@
+ 	if (of_property_read_u32(np, "fmsh,gmac-number", &gmac->gmac_seq))
+ 		gmac->gmac_seq = 0;
+ 
++	/*
++	 * Only the MAC whose node carries a "pl-ptp" phandle uses the PL PTP
++	 * block as its timestamp backend. On this board e0047000 (eth0) has
++	 * the phandle; e0049000 (eth1) has not and must keep the plain
++	 * stmmac behaviour.
++	 */
++	if (of_find_property(np, "pl-ptp", NULL))
++		plat_dat->has_pl_ptp = true;
++
+ 	/* platform data specifying hardware features and callbacks.
+ 	 * hardware features were copied from fmql drivers. */
+ 	plat_dat->has_gmac = true;

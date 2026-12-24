@@ -1,0 +1,101 @@
+--- a/src/beam_data.c
++++ b/src/beam_data.c
+@@ -169,17 +169,16 @@
+ }
+ 
+ /********************************************************************************
+- * 名称：                    lookfor_five_sensor_num
++ * 名称：                    lookfor_non_motion_sensor_num
+  * 功能：                    确定几个传感器各自的条数
+  * 入口参数：            	 const int *ptr_sensor1,const int *ptr_sensor3,const int *ptr_sensor4,const int *ptr_sensor5
+  * 出口参数：            	 无
+  *********************************************************************************/
+-void lookfor_five_sensor_num(const int *ptr_sensor1,const int *ptr_sensor2,const int *ptr_sensor3,const int *ptr_sensor4,const int *ptr_sensor5)
++static void lookfor_non_motion_sensor_num(const int *ptr_sensor1,const int *ptr_sensor2,const int *ptr_sensor3,const int *ptr_sensor5)
+ {
+ 	sensor1_num = 0;
+ 	sensor2_num = 0;
+ 	sensor3_num = 0;
+-	sensor4_num = 0;
+ 	sensor5_num = 0;
+ 	int m;
+ 	for (m=0;m<100;m++)
+@@ -206,20 +205,31 @@
+ 		{
+ 			sensor3_num++;
+ 		}
+-		if ((*(ptr_sensor4+offset1)==0xDDDDDDDD)&&(fabs(*(ptr_sensor4+offset2)-(ptr_fpga_frame_first->FrameNumber-1))<=2))
+-		{
+-			sensor4_num++;
+-		}
+ 		if ((*(ptr_sensor5+offset1)==0xDDDDDDDD)&&(fabs(*(ptr_sensor5+offset2)-(ptr_fpga_frame_first->FrameNumber-1))<=2))
+ 		{
+ 			sensor5_num++;
+ 		}
+ 	}
+-	/*
+-	 * 传感器数量已经按当前 FPGA 帧号统计完成。
+-	 * 这里统一打印 5 类传感器的条数，便于确认传感器 DDR 中
+-	 * 实际找到的数据数量，以及后续组包时使用的长度是否正确。
+-	 */
++}
++
++/* 姿态按期望帧号逐槽复制：匹配数量不是有效数据在 DDR 中的连续前缀长度。 */
++static void copy_current_motion_records(unsigned char *dst, const int *src)
++{
++	const unsigned int expected_frame = ptr_fpga_frame_first->FrameNumber - 1U;
++	const volatile unsigned int *slot = (const volatile unsigned int *)src;
++	int m;
++
++	sensor4_num = 0;
++	for (m = 0; m < 100; ++m, slot += SIZE_OF_ONE_PING_SENSOR / sizeof(*slot))
++	{
++		if (slot[0] == 0xDDDDDDDDU && slot[1] == expected_frame)
++		{
++			my_copy(dst + sensor4_num * SIZE_OF_ONE_PING_SENSOR,
++				(volatile unsigned char *)slot, SIZE_OF_ONE_PING_SENSOR);
++			++sensor4_num;
++		}
++	}
++
+ 	DBG("Sensor counts: frame=%u sensor1=%d sensor2=%d sensor3=%d sensor4=%d sensor5=%d\n",
+ 	    ptr_fpga_frame_first->FrameNumber,
+ 	    sensor1_num, sensor2_num, sensor3_num, sensor4_num, sensor5_num);
+@@ -233,11 +243,11 @@
+  *********************************************************************************/
+ void copy_sensor_data(const int *ptr_sensor1,const int *ptr_sensor2,const int *ptr_sensor3,const int *ptr_sensor4,const int *ptr_sensor5)
+ {
+-	lookfor_five_sensor_num(ptr_sensor1,ptr_sensor2,ptr_sensor3,ptr_sensor4,ptr_sensor5);
++	lookfor_non_motion_sensor_num(ptr_sensor1,ptr_sensor2,ptr_sensor3,ptr_sensor5);
+ 	my_copy((unsigned char *)(ddr_sonar_data + ptr_send_to_upper_package_first->SonarDataLength + SONAR_DATA_OFFSET + SIZE_OF_SENSOR_FIRST), (unsigned char *)ptr_sensor1, sensor1_num*SIZE_OF_ONE_PING_SENSOR); 
+ 	my_copy((unsigned char *)(ddr_sonar_data + ptr_send_to_upper_package_first->SonarDataLength + SONAR_DATA_OFFSET + SIZE_OF_SENSOR_FIRST + SIZE_OF_LONG + sensor1_num * SIZE_OF_ONE_PING_SENSOR), (unsigned char *)ptr_sensor2, sensor2_num * SIZE_OF_ONE_PING_SENSOR); 
+ 	my_copy((unsigned char *)(ddr_sonar_data + ptr_send_to_upper_package_first->SonarDataLength + SONAR_DATA_OFFSET + SIZE_OF_SENSOR_FIRST + SIZE_OF_LONG *2 + sensor1_num * SIZE_OF_ONE_PING_SENSOR), (unsigned char *)ptr_sensor3, sensor3_num * SIZE_OF_ONE_PING_SENSOR); 
+-	my_copy((unsigned char *)(ddr_sonar_data + ptr_send_to_upper_package_first->SonarDataLength + SONAR_DATA_OFFSET + SIZE_OF_SENSOR_FIRST + SIZE_OF_LONG *3+(sensor1_num+sensor3_num)*SIZE_OF_ONE_PING_SENSOR), (unsigned char *)ptr_sensor4, sensor4_num*SIZE_OF_ONE_PING_SENSOR);
++	copy_current_motion_records((unsigned char *)(ddr_sonar_data + ptr_send_to_upper_package_first->SonarDataLength + SONAR_DATA_OFFSET + SIZE_OF_SENSOR_FIRST + SIZE_OF_LONG *3+(sensor1_num+sensor3_num)*SIZE_OF_ONE_PING_SENSOR), ptr_sensor4);
+ 	my_copy((unsigned char *)(ddr_sonar_data + ptr_send_to_upper_package_first->SonarDataLength + SONAR_DATA_OFFSET + SIZE_OF_SENSOR_FIRST + SIZE_OF_LONG *4+(sensor1_num+sensor3_num+sensor4_num)*SIZE_OF_ONE_PING_SENSOR), (unsigned char *)ptr_sensor5,sensor5_num*SIZE_OF_ONE_PING_SENSOR);
+ }
+ 
+@@ -293,11 +303,11 @@
+  * **********************************************************************************/
+ void copy_sensor_data_streaming(const int *ptr_sensor1,const int *ptr_sensor2,const int *ptr_sensor3,const int *ptr_sensor4,const int *ptr_sensor5)
+ {
+-	lookfor_five_sensor_num(ptr_sensor1,ptr_sensor2,ptr_sensor3,ptr_sensor4,ptr_sensor5);
++	lookfor_non_motion_sensor_num(ptr_sensor1,ptr_sensor2,ptr_sensor3,ptr_sensor5);
+ 	my_copy((unsigned char *)(ddr_sonar_data + SIZE_OF_SENSOR_FIRST), (unsigned char *)ptr_sensor1, sensor1_num*SIZE_OF_ONE_PING_SENSOR); 
+ 	my_copy((unsigned char *)(ddr_sonar_data + SIZE_OF_SENSOR_FIRST + SIZE_OF_LONG + sensor1_num * SIZE_OF_ONE_PING_SENSOR), (unsigned char *)ptr_sensor2, sensor2_num * SIZE_OF_ONE_PING_SENSOR); 
+ 	my_copy((unsigned char *)(ddr_sonar_data + SIZE_OF_SENSOR_FIRST + SIZE_OF_LONG *2 + sensor1_num * SIZE_OF_ONE_PING_SENSOR), (unsigned char *)ptr_sensor3, sensor3_num * SIZE_OF_ONE_PING_SENSOR); 
+-	my_copy((unsigned char *)(ddr_sonar_data + SIZE_OF_SENSOR_FIRST + SIZE_OF_LONG *3+(sensor1_num+sensor3_num)*SIZE_OF_ONE_PING_SENSOR), (unsigned char *)ptr_sensor4, sensor4_num*SIZE_OF_ONE_PING_SENSOR);
++	copy_current_motion_records((unsigned char *)(ddr_sonar_data + SIZE_OF_SENSOR_FIRST + SIZE_OF_LONG *3+(sensor1_num+sensor3_num)*SIZE_OF_ONE_PING_SENSOR), ptr_sensor4);
+ 	my_copy((unsigned char *)(ddr_sonar_data + SIZE_OF_SENSOR_FIRST + SIZE_OF_LONG *4+(sensor1_num+sensor3_num+sensor4_num)*SIZE_OF_ONE_PING_SENSOR), (unsigned char *)ptr_sensor5,sensor5_num*SIZE_OF_ONE_PING_SENSOR);
+ }
+ 
+--- a/src/beam_data.h
++++ b/src/beam_data.h
+@@ -4,7 +4,6 @@
+ void my_copy(volatile unsigned char *dst, volatile unsigned char *src, int sz);
+ unsigned short checksum(char *buf, unsigned int nword);
+ int send_all_package_to_upper(void);
+-void lookfor_five_sensor_num(const int *ptr_sensor1,const int *ptr_sensor2,const int *ptr_sensor3,const int *ptr_sensor4,const int *ptr_sensor5);
+ void copy_sensor_data(const int *ptr_sensor1,const int *ptr_sensor2,const int *ptr_sensor3,const int *ptr_sensor4,const int *ptr_sensor5);
+ void copy_letf_three_sensor_num_to_ddr(void);
+ void copy_sensor_data_from_pingpang_buf(int *sensor,int* sensor_1,int *sensor_2,int *sensor_3,int* sensor_4);

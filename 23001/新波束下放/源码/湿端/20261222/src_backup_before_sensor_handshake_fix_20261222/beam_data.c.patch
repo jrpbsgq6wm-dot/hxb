@@ -1,0 +1,45 @@
+--- a/src/beam_data.c
++++ b/src/beam_data.c
+@@ -627,13 +627,41 @@
+ 		//CW信号无需脉压
+ 		if(cmd_package.WorkMode == 0){
+ 			my_copy((unsigned char *)(ddr_sonar_data + SONAR_DATA_OFFSET), (unsigned char *)(iq_addr + SIZE_OF_DATA_FIRST / 4), ptr_send_to_upper_package_first->SonarDataLength); 
+ 		}else{
+ 			/* LFM 信号使用带帧头的 PCIQ 乒乓区，数据从帧头后
+ 			 * 的 256 字节处开始。 */
+-			my_copy((unsigned char *)(ddr_sonar_data + SONAR_DATA_OFFSET), (unsigned char *)(pciq_addr + SIZE_OF_DATA_FIRST / 4), ptr_send_to_upper_package_first->SonarDataLength); 
++			/* 2026-11-05: PL now pads each PC channel stride to 8 bytes
++			 *   stride = (points*4 + 7) & ~7     (100 m: 21332 -> 21336)
++			 * A single contiguous copy would shift channel c by -c samples
++			 * (about -3.88 m at ch207). Copy per channel instead: read with
++			 * s_stride, write points*4, so the wire format is unchanged
++			 * (208 x points x 4 contiguous). */
++			{
++				int pts_lfm  = (int)((ptr_fpga_frame_first->AD_sn + 1) / SAMPLE_FACTOR);
++				int c_len    = pts_lfm * SIZE_OF_LONG;
++				int s_stride = (c_len + 7) & ~7;
++				unsigned char *pc_dst = (unsigned char *)(ddr_sonar_data + SONAR_DATA_OFFSET);
++				unsigned char *pc_src = (unsigned char *)pciq_addr + SIZE_OF_DATA_FIRST;
++				int ci;
++				DBG("PC copy: pts=%d c_len=%d s_stride=%d total=%u\n",
++				    pts_lfm, c_len, s_stride, ptr_send_to_upper_package_first->SonarDataLength);
++				if ((unsigned)(c_len * (int)SIZE_OF_CHANNEL_NUM) !=
++				    ptr_send_to_upper_package_first->SonarDataLength)
++				{
++					DBG("PC copy: length mismatch %u vs %u\n",
++					    (unsigned)(c_len * (int)SIZE_OF_CHANNEL_NUM),
++					    ptr_send_to_upper_package_first->SonarDataLength);
++				}
++				for (ci = 0; ci < (int)SIZE_OF_CHANNEL_NUM; ci++)
++				{
++					my_copy(pc_dst + (unsigned)ci * (unsigned)c_len,
++					        pc_src + (unsigned)ci * (unsigned)s_stride,
++					        c_len);
++				}
++			}
+ 		}
+ 		copy_sensor_data_from_pingpang_buf(sensor_addr,sensor_1,sensor_2,sensor_3,sensor_4);
+ 		copy_tail_to_sonar_data();
+ 		/*
+ 		 * LFM 时 8000 使用 PCIQ A/B Bank 的头和数据；8003 使用同一
+ 		 * Bank 对应的 IQ A/B Bank 头和数据。8003 只复用传感器数据、

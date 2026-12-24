@@ -1,0 +1,53 @@
+--- a/drivers/net/ethernet/stmicro/stmmac/stmmac.h
++++ b/drivers/net/ethernet/stmicro/stmmac/stmmac.h
+@@ -28,7 +28,31 @@
+ #include <linux/pci.h>
+ #include "common.h"
+ #include <linux/ptp_clock_kernel.h>
++#include <linux/pl_ptp.h>
+ #include <linux/reset.h>
++
++/*
++ * PL PTP backend: the PL block timestamps PTP frames on the GMII bus and
++ * pushes records into RX/TX FIFOs. Records carry no skb identity, so a
++ * record is matched against a frame by the PTP header fields below.
++ */
++#define PL_PTP_SPI_LEN		10
++#define PL_PTP_TS_CACHE_LEN	32
++#define PL_PTP_POP_BUDGET	8
++#define PL_PTP_FETCH_RETRIES	4
++#define PL_PTP_IPPROTO_UDP	17
++
++struct pl_ptp_key {
++	u8	message_type;
++	u8	domain_number;
++	u16	sequence_id;
++	u8	source_port_identity[PL_PTP_SPI_LEN];
++};
++
++struct pl_ptp_cache_entry {
++	struct pl_ptp_event	ev;
++	bool			valid;
++};
+ 
+ struct stmmac_resources {
+ 	void __iomem *addr;
+@@ -140,6 +164,18 @@
+ 	void __iomem *ptpaddr;
+ 	u32 mss;
+ 
++	/* PL PTP backend state (only used when plat->has_pl_ptp) */
++	struct pl_ptp_cache_entry pl_ptp_rx_cache[PL_PTP_TS_CACHE_LEN];
++	struct pl_ptp_cache_entry pl_ptp_tx_cache[PL_PTP_TS_CACHE_LEN];
++	unsigned int pl_ptp_rx_pos;
++	unsigned int pl_ptp_tx_pos;
++	spinlock_t pl_ptp_lock;
++	u64 pl_ptp_rx_hit;
++	u64 pl_ptp_rx_miss;
++	u64 pl_ptp_tx_hit;
++	u64 pl_ptp_tx_miss;
++	u64 pl_ptp_cache_drop;
++
+ #ifdef CONFIG_DEBUG_FS
+ 	struct dentry *dbgfs_dir;
+ 	struct dentry *dbgfs_rings_status;

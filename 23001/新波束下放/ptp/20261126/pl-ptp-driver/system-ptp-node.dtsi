@@ -1,0 +1,16 @@
+/*
+ * 将本节点插入实际 DTS 的 amba@0 总线中。
+ * 如果 system.dts 是反编译结果、没有 amba 标签，可直接把下面
+ * pl_ptp 节点复制到 amba@0 { ... } 的内部。
+ *
+ * 前提：FPGA bitstream 必须真正实现 RX/TX/CTRL 三个 AXI 从设备。
+ */
+pl_ptp: ptp-gmii-monitor@43c40000 {
+    compatible = "fmsh,pl-ptp";
+    reg = <0x43c40000 0x1000>,
+          <0x43c50000 0x1000>,
+          <0x43c60000 0x1000>;
+    reg-names = "rx", "tx", "ctrl";
+    max-adjust-ppb = <50000>;
+    status = "okay";
+};

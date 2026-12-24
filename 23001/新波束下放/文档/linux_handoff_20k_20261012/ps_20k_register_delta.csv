@@ -1,0 +1,12 @@
+parameter,register_or_interface,40k_existing_contract,20k_current_contract,PS/Linux action,notes
+Raw IQ point count,CBF 0x14 IQ_POINTS,2666 raw snapshots,2666 raw snapshots,KEEP 2666,Do not write 1333 here; PL derives effective points after decimate2
+Raw IQ bytes,CBF 0x24 INPUT_BYTES,2218112 bytes,2218112 bytes,KEEP 2218112,208 channels x I/Q int16 = 832 bytes per raw snapshot
+CBF effective points,PL internal,2666,1333,No direct PS register write,phase0 keeps raw rows 0 2 ... 2664
+Effective sample rate,frame metadata,40000 Hz,20000 Hz,Check downstream parser and protocol consumer,0x139 baseline reads 20000 from metadata; raw source remains 40000
+History delay,CBF 0x1C HISTORY_DELAY,10,10,Read only; do not rewrite,1323 valid outputs = 1333 - 10
+Angle table entry count,ANGLE_TABLE_DATA 0x160,256 entries,256 entries,KEEP 256,Beam index 0..255
+Angle entry format,ANGLE_TABLE_DATA 0x160,signed Q3.29 radians,signed Q3.29 radians,KEEP encoding and values,Do not scale angles by 1/2; do not send degrees or float bits
+Angle refresh interval,CBF 0x18 ROLL_INTERVAL,200 raw/effective-equivalent points,100 effective/source points nominal,Set effective-coordinate cadence selected by PS scheduler,100 effective is nominal 5ms; measured writer path took 34.7ms and missed short targets
+Roll compensation,CBF 0x6C + CFG 0x44,legacy PL roll path,0 in PS-final-angle mode,Write roll sign=0 and roll Q29=0,Final angles already include PS angle/roll selection
+Target source coordinate,CBF 0x140 / 0x154,legacy/source-specific,CBF effective/source coordinate,Use active source + active cadence; do not apply a separate -10 raw correction,Board baseline: ACTIVE_SOURCE is output-row/source index after common delay
+AXI write-gate diagnostic,CBF 0x168 ANGLE_WR_ERR,not present in legacy angle interface,retained in 0x140,Read before/after controlled MMIO/table tests; W1C flags/count only after recording,Requires aligned full 32-bit writes; not an angle-table commit status register

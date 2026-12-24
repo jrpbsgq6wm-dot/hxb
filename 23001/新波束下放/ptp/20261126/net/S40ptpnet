@@ -1,0 +1,74 @@
+#!/bin/sh
+#
+# 固定 FMQL7045 双网口的名字与 IP
+#
+#   00:01:02:03:04:05  e0047000  PL 网口  ->  eth0  ->  192.168.1.4/24
+#   00:01:02:03:04:06  e0049000  PS 网口  ->  eth1  ->  192.168.0.4/24
+#
+# 为什么需要这个脚本：
+#   内核里两个 stmmac 实例的 probe 顺序并不稳定（例如某次 probe 被
+#   -EPROBE_DEFER 推迟一次），Linux 分配 eth0/eth1 的顺序就跟着变。
+#   一旦反了，按名字配 IP 就会配到错误的物理口上，表现就是"网线插对、
+#   网段也对、就是不通"。
+#
+# 这里不依赖名字，而是按 MAC 认口；名字不对就改名，再配 IP。
+#
+# 安装：
+#   cp S40ptpnet /etc/init.d/S40ptpnet
+#   chmod +x /etc/init.d/S40ptpnet
+# 并确认原来的网络初始化脚本里不再按名字写死 IP，避免互相覆盖。
+
+PATH=/sbin:/usr/sbin:/bin:/usr/bin
+PL_MAC=00:01:02:03:04:05
+PS_MAC=00:01:02:03:04:06
+PL_IP=192.168.1.4/24
+PS_IP=192.168.0.4/24
+
+pl_dev=""
+ps_dev=""
+
+for n in $(ls /sys/class/net); do
+	case "$n" in
+	eth*|plptp*|psport*) ;;
+	*) continue ;;
+	esac
+	mac=$(cat /sys/class/net/$n/address 2>/dev/null)
+	case "$mac" in
+	"$PL_MAC") pl_dev=$n ;;
+	"$PS_MAC") ps_dev=$n ;;
+	esac
+done
+
+if [ -z "$pl_dev" ] || [ -z "$ps_dev" ]; then
+	echo "S40ptpnet: 找不到 PL/PS 网口 (pl='$pl_dev' ps='$ps_dev')" >&2
+	echo "S40ptpnet: 当前网口与 MAC：" >&2
+	for n in /sys/class/net/eth*; do
+		[ -e "$n" ] || continue
+		echo "    $(basename $n) $(cat $n/address)" >&2
+	done
+	exit 1
+fi
+
+# 名字不是 eth0/eth1 时改名。两步改名是为了避免 eth0<->eth1 交换时互相占位。
+if [ "$pl_dev" != "eth0" ] || [ "$ps_dev" != "eth1" ]; then
+	ip link set dev "$pl_dev" down
+	ip link set dev "$pl_dev" name tmp-pl 2>/dev/null
+	ip link set dev "$ps_dev" down
+	ip link set dev "$ps_dev" name tmp-ps 2>/dev/null
+	ip link set dev tmp-pl name eth0 2>/dev/null
+	ip link set dev tmp-ps name eth1 2>/dev/null
+	pl_dev=eth0
+	ps_dev=eth1
+	echo "S40ptpnet: 已按 MAC 重命名 -> PL=eth0 PS=eth1"
+fi
+
+for pair in "$pl_dev $PL_IP" "$ps_dev $PS_IP"; do
+	dev=${pair%% *}
+	addr=${pair##* }
+	ip link set dev "$dev" up
+	ip addr flush dev "$dev" 2>/dev/null
+	ip addr add "$addr" dev "$dev"
+	echo "S40ptpnet: $dev -> $addr ($(cat /sys/class/net/$dev/address))"
+done
+
+exit 0

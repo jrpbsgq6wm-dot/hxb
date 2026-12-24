@@ -1,0 +1,118 @@
+/*************************************************************
+Function   :  GetSyncRoll
+Date       :  2019-09-18
+upDate     :  2020-03-06
+			 2021-11-04
+			 2022-12-26
+Description:  寻找TOA前后时刻的横摇值做线性拟合,计算TOA的橫摇值.
+Input      :  psBDPara,
+			 lastTOA,	前一Ping同波束号TOA.
+			 lastTOANum,前一Ping同波束号TOA个数.
+Output     :  Roll
+
+
+***************************************************************/
+void GetSyncRoll(BDPara* psBDPara, float* lastTOA, int lastTOANum, float* Roll)
+{
+	if (lastTOANum <= 0 || lastTOANum > GL_maxTOANum)
+	{
+		return;
+	}
+
+	///<summary> 判断横摇是否满足拟合条件 </summary> 
+	if (psBDPara->iMotionNum == 1)
+	{
+		psBDPara->fRoll = psBDPara->pfRollArr[0];
+		ippsSet_32f(psBDPara->pfRollArr[0], Roll, lastTOANum);
+		return;
+	}
+
+	if (psBDPara->iMotionNum < 1)
+	{
+		psBDPara->fRoll = 0;
+		ippsZero_32f(Roll, lastTOANum);
+		return;
+	}
+
+	if (abs(psBDPara->fRoll) > dMaxCompensateRoll)
+	{
+		psBDPara->fRoll = 0;
+		ippsZero_32f(Roll, lastTOANum);
+		return;
+	}
+
+	float fRollSum;
+	ippsAbs_32f(psBDPara->pfRollArr, Roll, psBDPara->iMotionNum);
+	ippsSum_32f(Roll, psBDPara->iMotionNum, &fRollSum, ippAlgHintAccurate);
+	if (fRollSum <= 0 && abs(psBDPara->fRoll) > 0)//发射时刻横摇值与横摇数组不匹配,20221214
+	{
+		psBDPara->fRoll = 0;
+		ippsZero_32f(Roll, lastTOANum);
+		return;
+	}
+
+	float fMaxTOA = 0.0f;
+	ippsMax_32f(lastTOA, lastTOANum, &fMaxTOA);
+	if (fMaxTOA <= 0.5e-3f) //若无历史TOA,以发射时刻Roll处理, 20211126
+	{
+		ippsSet_32f(psBDPara->fRoll, Roll, lastTOANum);
+		return;
+	}
+
+	///<summary> 横摇拟合 </summary> 
+	double dTime;			//roll采样时间与波达时间的差,ms
+	double dSonarDataTime;	//波达时间,ms
+	double da, db, dc;
+	int iInfo1, iInfo2;		//记录波达时间前后对应的roll位置
+	for (int m = 0; m < lastTOANum; m++)
+	{
+		iInfo1 = -1;
+		iInfo2 = -1;
+		dSonarDataTime = (double)lastTOA[m] * 1000.0;
+
+		/// <summary> 搜素波达时刻前后的roll </summary>
+		for (int i = psBDPara->iMotionNum - 1; i >= 0; i--)
+		{
+			dTime = psBDPara->pdMotionTime[i] - dSonarDataTime;
+			if (dTime >= 0)
+			{
+				iInfo2 = i;
+			}
+			else
+			{
+				iInfo1 = i;
+			}
+			if (iInfo1 >= 0 && iInfo2 >= 0) break;
+		}
+
+		/// <summary> roll梯型法数值积分拟合插值 </summary>
+		if (iInfo1 == -1 && iInfo2 == -1) //未搜到合适的roll,则使用接收0时刻的roll
+		{
+			Roll[m] = psBDPara->fRoll;
+		}
+		else if (iInfo1 == -1)			  //未搜到波前时刻的roll
+		{
+			Roll[m] = psBDPara->pfRollArr[0];
+		}
+		else if (iInfo2 == -1)			 //未搜到波后时刻的roll
+		{
+			Roll[m] = psBDPara->pfRollArr[psBDPara->iMotionNum - 1];
+		}
+		else
+		{
+			da = dSonarDataTime - psBDPara->pdMotionTime[iInfo1];
+			db = psBDPara->pdMotionTime[iInfo2] - dSonarDataTime;
+			dc = psBDPara->pdMotionTime[iInfo2] - psBDPara->pdMotionTime[iInfo1];
+			if (dc < 1)    //波达时间前后的roll时间相同
+			{
+				Roll[m] = psBDPara->pfRollArr[iInfo1];
+			}
+			else
+			{
+				Roll[m] = (float)((psBDPara->pfRollArr[iInfo1] * db + psBDPara->pfRollArr[iInfo2] * da) / dc);
+			}
+		}
+	}
+
+	return;
+}

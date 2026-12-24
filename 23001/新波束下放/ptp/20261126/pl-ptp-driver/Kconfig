@@ -1,0 +1,13 @@
+config FMSH_PL_PTP
+	tristate "FMSH PL PTP GMII monitor"
+	depends on OF && HAS_IOMEM
+	select MISC_DEVICES
+	select PTP_1588_CLOCK
+	help
+	  FMSH PL PTP GMII 监听模块驱动。
+
+	  驱动运行在 PS 侧 Linux 中，负责读取 PL 中 RX/TX AXI-Lite
+	  FIFO 的时间戳记录，并通过 /dev/pl-ptp 提供给用户态。
+
+	  配置 1009 版 ctrl 资源并通过 VERSION/CAPABILITY 检查后，
+	  注册 PTP Hardware Clock；当前 RTL 没有中断。

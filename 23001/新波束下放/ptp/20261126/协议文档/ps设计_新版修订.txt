@@ -1,0 +1,124 @@
+新版 PS 侧 PTP 驱动说明
+
+一、当前硬件接口
+
+PS 通过 AXI-Lite 访问 PL 中的 PTP 硬件模块：
+
+    RX FIFO：0x43C40000
+    TX FIFO：0x43C50000
+    CTRL：   0x43C60000
+
+当前实际 FPGA CTRL 版本来自 Excel 工作表“PTP控制寄存器的实现”：
+
+    DEVICE_ID：0x50545031
+    VERSION：  0x00010000
+    CAPABILITY：0x0000003F
+    CTRL 当前不使用中断。
+
+二、PS 侧驱动
+
+新版驱动目录：
+
+    ptp20261125/pl-ptp-driver
+
+驱动匹配标签：
+
+    compatible = "fmsh,pl-ptp";
+
+驱动功能：
+
+    1. 映射 RX、TX、CTRL 三段 AXI-Lite 资源。
+    2. 校验三段硬件 DEVICE_ID。
+    3. 校验 CTRL VERSION 和 CAPABILITY。
+    4. 读取 RX/TX FIFO 时间戳记录。
+    5. 注册 /dev/pl-ptp。
+    6. 注册 Linux PHC /dev/ptpX。
+    7. 实现 gettime64、settime64、adjtime、adjfine。
+    8. 支持 PTP/GPS 时间源切换。
+    9. 支持 GPS/TOD 秒值提交。
+   10. 当前通过轮询读取 FIFO，不使用中断。
+
+三、当前网口驱动
+
+当前 system.dts 中的网口节点为：
+
+    compatible = "fmsh,fmql-gmac", "snps,dwmac-3.70a", "snps,dwmac";
+
+Linux 侧驱动路径为：
+
+    fmql-dwmac
+    stmmac_main.c
+    stmmac_ethtool.c
+    stmmac_ptp.c
+
+当前不是 macb 驱动。PL 只在 GMII 旁路监听 PTP 报文，正常以太网数据仍由 PS GMAC 处理。
+
+四、设备树要求
+
+当前 system.dts 还没有 PTP 节点。使用 pl-ptp-driver/system-ptp-node.dtsi 中的节点，或将以下节点复制到 system.dts 的 amba@0 内部：
+
+    pl_ptp: ptp-gmii-monitor@43c40000 {
+        compatible = "fmsh,pl-ptp";
+        reg = <0x43c40000 0x1000>,
+              <0x43c50000 0x1000>,
+              <0x43c60000 0x1000>;
+        reg-names = "rx", "tx", "ctrl";
+        max-adjust-ppb = <50000>;
+        status = "okay";
+    };
+
+只有 FPGA bitstream 确实实现 CTRL 地址 0x43C60000 时，设备树才能添加 ctrl 资源。旧版只实现 RX/TX 的 bitstream 不能使用这份三资源设备树。
+
+五、基本操作
+
+    insmod pl_ptp.ko
+    dmesg | grep -i pl-ptp
+    ls -l /dev/pl-ptp /dev/ptp*
+
+使用新版调试程序：
+
+    ./pl-ptp-dump --ctrl-status
+    ./pl-ptp-dump --mode ptp
+    ./pl-ptp-dump --get-time
+    ./pl-ptp-dump --adj-time 1000000
+    ./pl-ptp-dump --rate-ns-per-sec 1000
+    ./pl-ptp-dump --rate-ns-per-sec 0
+    ./pl-ptp-dump
+
+六、时间接口说明
+
+PTP 模式下：
+
+    STATUS.bit0 = 1 才表示当前时间有效。
+    0x28 写 1 请求快照。
+    等待 0x40.bit3 清零。
+    读取 0x44、0x48、0x4C 得到 PTP/TAI 时间。
+
+粗调：
+
+    写 0x2C、0x30、0x34。
+    写 0x3C.bit0 提交。
+
+微调：
+
+    写 0x38，单位为 signed ns/s。
+    写 0x3C.bit1 提交。
+
+新版 CTRL 没有绝对 PTP 时间装载寄存器。驱动的 settime64 只能在当前时间有效时，通过“读取当前时间并提交粗调差值”完成近似设时。
+
+七、后续工作
+
+当前驱动可以完成 PL FIFO 和 PHC 的独立验证，但还不能让 ptp4l 直接使用 PL FIFO 时间戳。
+
+后续需要在 fmql-dwmac/stmmac 中完成：
+
+    1. ethtool -T eth0 硬件时间戳能力报告。
+    2. RX FIFO 记录与 RX skb 配对。
+    3. TX FIFO 记录与 TX skb 配对。
+    4. 填写 skb_hwtstamps。
+    5. 将 TX 硬件时间戳返回 socket error queue。
+    6. 使用 ptp4l -H -i eth0 做完整闭环验证。
+
+详细操作见：
+
+    PL_PTP驱动使用指南.md

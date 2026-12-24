@@ -1,0 +1,468 @@
+--- a/drivers/net/ethernet/stmicro/stmmac/stmmac_main.c
++++ b/drivers/net/ethernet/stmicro/stmmac/stmmac_main.c
+@@ -45,6 +45,9 @@
+ #include <linux/seq_file.h>
+ #endif /* CONFIG_DEBUG_FS */
+ #include <linux/net_tstamp.h>
++#include <linux/pl_ptp.h>
++#include <asm/unaligned.h>
++#include <linux/delay.h>
+ #include "stmmac_ptp.h"
+ #include "stmmac.h"
+ #include <linux/reset.h>
+@@ -437,6 +440,235 @@
+  * This function will read timestamp from the descriptor & pass it to stack.
+  * and also perform some sanity checks.
+  */
++/* ---------- PL PTP backend: FIFO record <-> frame matching ---------- */
++
++static bool stmmac_pl_ptp_is_ptp_port(u16 port)
++{
++	return port == 319 || port == 320;
++}
++
++static bool stmmac_pl_ptp_key_match(const struct pl_ptp_event *ev,
++					const struct pl_ptp_key *key)
++{
++	if (ev->message_type != key->message_type)
++		return false;
++	if (ev->domain_number != key->domain_number)
++		return false;
++	if (ev->sequence_id != key->sequence_id)
++		return false;
++	if (memcmp(ev->source_port_identity, key->source_port_identity,
++		   PL_PTP_SPI_LEN))
++		return false;
++
++	return true;
++}
++
++/*
++ * Parse the PTP header out of an Ethernet frame.
++ *
++ * Handles IEEE 1588 over Ethernet (0x88F7), over IPv4/UDP and over
++ * IPv6/UDP. IPv6 extension headers are not walked; if a PTP frame ever
++ * carries one the record simply fails to match and is counted as a miss.
++ */
++static int stmmac_pl_ptp_parse_skb(struct sk_buff *skb,
++				   struct pl_ptp_key *key)
++{
++	unsigned int offset = ETH_HLEN;
++	unsigned int ptp_off;
++	const u8 *p;
++	u16 proto;
++
++	if (!skb || skb_headlen(skb) < ETH_HLEN + 34)
++		return -EINVAL;
++
++	p = skb->data;
++	proto = get_unaligned_be16(p + 12);
++
++	if (proto == ETH_P_8021Q || proto == 0x88a8) {
++		offset += 4;
++		if (skb_headlen(skb) < offset + 2)
++			return -EINVAL;
++		proto = get_unaligned_be16(p + offset - 2);
++	}
++
++	switch (proto) {
++	case ETH_P_1588:
++		ptp_off = offset;
++		break;
++	case ETH_P_IP: {
++		unsigned int ihl, udp_off;
++
++		if (skb_headlen(skb) < offset + 20)
++			return -EINVAL;
++		if ((p[offset] >> 4) != 4)
++			return -EINVAL;
++		ihl = (p[offset] & 0x0f) * 4;
++		if (ihl < 20)
++			return -EINVAL;
++		if (p[offset + 9] != PL_PTP_IPPROTO_UDP)
++			return -EINVAL;
++
++		udp_off = offset + ihl;
++		if (skb_headlen(skb) < udp_off + 8)
++			return -EINVAL;
++		if (!stmmac_pl_ptp_is_ptp_port(get_unaligned_be16(p + udp_off + 2)))
++			return -EINVAL;
++
++		ptp_off = udp_off + 8;
++		break;
++	}
++	case ETH_P_IPV6: {
++		unsigned int udp_off;
++
++		if (skb_headlen(skb) < offset + 40)
++			return -EINVAL;
++		if ((p[offset] >> 4) != 6)
++			return -EINVAL;
++		if (p[offset + 6] != PL_PTP_IPPROTO_UDP)
++			return -EINVAL;
++
++		udp_off = offset + 40;
++		if (skb_headlen(skb) < udp_off + 8)
++			return -EINVAL;
++		if (!stmmac_pl_ptp_is_ptp_port(get_unaligned_be16(p + udp_off + 2)))
++			return -EINVAL;
++
++		ptp_off = udp_off + 8;
++		break;
++	}
++	default:
++		return -EINVAL;
++	}
++
++	if (skb_headlen(skb) < ptp_off + 34)
++		return -EINVAL;
++
++	/* PTPv2 only: the FIFO decoder assumes the 34-byte v2 header layout. */
++	if ((p[ptp_off + 1] & 0x0f) != 2)
++		return -EINVAL;
++
++	key->message_type = p[ptp_off] & 0x0f;
++	key->domain_number = p[ptp_off + 4];
++	key->sequence_id = get_unaligned_be16(p + ptp_off + 30);
++	memcpy(key->source_port_identity, p + ptp_off + 20, PL_PTP_SPI_LEN);
++
++	return 0;
++}
++
++/*
++ * Look a record up in the software cache, topping the cache up from the PL
++ * FIFO when needed. The cache exists because a FIFO record can appear a few
++ * microseconds after the MAC sees the frame, and because discarding a record
++ * that belongs to another session would make that frame miss its timestamp.
++ */
++static int stmmac_pl_ptp_fetch(struct stmmac_priv *priv, bool tx,
++				   const struct pl_ptp_key *key,
++				   struct pl_ptp_event *out)
++{
++	struct pl_ptp_cache_entry *cache = tx ? priv->pl_ptp_tx_cache :
++							priv->pl_ptp_rx_cache;
++	unsigned int *pos = tx ? &priv->pl_ptp_tx_pos : &priv->pl_ptp_rx_pos;
++	unsigned long flags;
++	int attempt, i;
++
++	for (attempt = 0; attempt < PL_PTP_FETCH_RETRIES; attempt++) {
++		spin_lock_irqsave(&priv->pl_ptp_lock, flags);
++
++		for (i = 0; i < PL_PTP_TS_CACHE_LEN; i++) {
++			if (!cache[i].valid)
++				continue;
++			if (!stmmac_pl_ptp_key_match(&cache[i].ev, key))
++				continue;
++			*out = cache[i].ev;
++			cache[i].valid = false;
++			spin_unlock_irqrestore(&priv->pl_ptp_lock, flags);
++			return 0;
++		}
++
++		/* Cache miss: pull a few fresh records out of the FIFO. */
++		for (i = 0; i < PL_PTP_POP_BUDGET; i++) {
++			struct pl_ptp_event ev;
++			int ret;
++
++			ret = tx ? pl_ptp_kernel_pop_tx(&ev) :
++				   pl_ptp_kernel_pop_rx(&ev);
++			if (ret)
++				break;
++
++			if (cache[*pos].valid)
++				priv->pl_ptp_cache_drop++;
++			cache[*pos].ev = ev;
++			cache[*pos].valid = true;
++			*pos = (*pos + 1) % PL_PTP_TS_CACHE_LEN;
++		}
++
++		spin_unlock_irqrestore(&priv->pl_ptp_lock, flags);
++
++		if (attempt + 1 < PL_PTP_FETCH_RETRIES)
++			udelay(20);
++	}
++
++	return -ENOENT;
++}
++
++static void stmmac_pl_ptp_tx_tstamp(struct stmmac_priv *priv,
++					struct sk_buff *skb)
++{
++	struct skb_shared_hwtstamps shhwtstamp;
++	struct pl_ptp_event ev;
++	struct pl_ptp_key key;
++	u64 ns;
++	if (stmmac_pl_ptp_parse_skb(skb, &key))
++		return;
++	if (stmmac_pl_ptp_fetch(priv, true, &key, &ev)) {
++		priv->pl_ptp_tx_miss++;
++		if (priv->pl_ptp_tx_miss <= 5)
++			netdev_warn(priv->dev,
++				"PL PTP TX ts miss: type=0x%02x domain=%u seq=%u (hit %llu miss %llu)\n",
++				key.message_type, key.domain_number,
++				key.sequence_id, priv->pl_ptp_tx_hit,
++				priv->pl_ptp_tx_miss);
++		return;
++	}
++
++	ns = (u64)ev.seconds * NSEC_PER_SEC + ev.nanoseconds;
++	priv->pl_ptp_tx_hit++;
++	memset(&shhwtstamp, 0, sizeof(shhwtstamp));
++	shhwtstamp.hwtstamp = ns_to_ktime(ns);
++
++	skb_tstamp_tx(skb, &shhwtstamp);
++}
++
++static void stmmac_pl_ptp_rx_tstamp(struct stmmac_priv *priv,
++					struct sk_buff *skb)
++{
++	struct skb_shared_hwtstamps *shhwtstamp;
++	struct pl_ptp_event ev;
++	struct pl_ptp_key key;
++	u64 ns;
++
++	if (stmmac_pl_ptp_parse_skb(skb, &key))
++		return;
++
++	if (stmmac_pl_ptp_fetch(priv, false, &key, &ev)) {
++		priv->pl_ptp_rx_miss++;
++		if (priv->pl_ptp_rx_miss <= 5)
++			netdev_warn(priv->dev,
++				"PL PTP RX ts miss: type=0x%02x domain=%u seq=%u (hit %llu miss %llu)\n",
++				key.message_type, key.domain_number,
++				key.sequence_id, priv->pl_ptp_rx_hit,
++				priv->pl_ptp_rx_miss);
++		return;
++	}
++
++	ns = (u64)ev.seconds * NSEC_PER_SEC + ev.nanoseconds;
++	priv->pl_ptp_rx_hit++;
++
++	shhwtstamp = skb_hwtstamps(skb);
++	memset(shhwtstamp, 0, sizeof(*shhwtstamp));
++	shhwtstamp->hwtstamp = ns_to_ktime(ns);
++}
++
+ static void stmmac_get_tx_hwtstamp(struct stmmac_priv *priv,
+ 				   struct dma_desc *p, struct sk_buff *skb)
+ {
+@@ -449,6 +681,12 @@
+ 	/* exit if skb doesn't support hw tstamp */
+ 	if (likely(!skb || !(skb_shinfo(skb)->tx_flags & SKBTX_IN_PROGRESS)))
+ 		return;
++
++	/* PL PTP backend: the timestamp comes from the PL FIFO */
++	if (priv->plat->has_pl_ptp) {
++		stmmac_pl_ptp_tx_tstamp(priv, skb);
++		return;
++	}
+ 
+ 	/* check tx tstamp status */
+ 	if (priv->hw->desc->get_tx_timestamp_status(p)) {
+@@ -484,6 +722,13 @@
+ 
+ 	if (!priv->hwts_rx_en)
+ 		return;
++
++	/* PL PTP backend: the timestamp comes from the PL FIFO */
++	if (priv->plat->has_pl_ptp) {
++		stmmac_pl_ptp_rx_tstamp(priv, skb);
++		return;
++	}
++
+ 	/* For GMAC4, the valid timestamp is from CTX next desc. */
+ 	if (priv->plat->has_gmac4)
+ 		desc = np;
+@@ -511,6 +756,82 @@
+  *  Return Value:
+  *  0 on success and an appropriate -ve integer on failure.
+  */
++static int stmmac_pl_ptp_hwtstamp_ioctl(struct stmmac_priv *priv,
++					struct ifreq *ifr)
++{
++	struct hwtstamp_config config;
++
++	if (copy_from_user(&config, ifr->ifr_data, sizeof(config)))
++		return -EFAULT;
++
++	/* reserved for future extensions */
++	if (config.flags)
++		return -EINVAL;
++
++	switch (config.tx_type) {
++	case HWTSTAMP_TX_OFF:
++		priv->hwts_tx_en = 0;
++		break;
++	case HWTSTAMP_TX_ON:
++		priv->hwts_tx_en = 1;
++		break;
++	default:
++		return -ERANGE;
++	}
++
++	/*
++	 * 时间戳报文必须"完成即中断"。
++	 *
++	 * 默认 TX 完成是靠合并定时器触发的：STMMAC_COAL_TX_TIMER = 40000us，
++	 * 也就是报文发出后最多要等 40ms 才会跑 stmmac_tx_clean，硬件时间戳
++	 * 才能回填给 socket。而 ptp4l 默认 tx_timestamp_timeout 只有 10ms，
++	 * 等不到就判 send sync failed，端口直接进 FAULTY。
++	 *
++	 * 把 tx_coal_frames 置 0，使每帧都走 set_tx_ic() 分支（该位让 DMA
++	 * 在该描述符完成时立即产生中断），从而及时上报时间戳。
++	 */
++	if (priv->hwts_tx_en)
++		priv->tx_coal_frames = 0;
++	else
++		priv->tx_coal_frames = STMMAC_TX_FRAMES;
++
++	switch (config.rx_filter) {
++	case HWTSTAMP_FILTER_NONE:
++		priv->hwts_rx_en = 0;
++		break;
++	case HWTSTAMP_FILTER_PTP_V1_L4_EVENT:
++	case HWTSTAMP_FILTER_PTP_V1_L4_SYNC:
++	case HWTSTAMP_FILTER_PTP_V1_L4_DELAY_REQ:
++	case HWTSTAMP_FILTER_PTP_V2_L4_EVENT:
++	case HWTSTAMP_FILTER_PTP_V2_L4_SYNC:
++	case HWTSTAMP_FILTER_PTP_V2_L4_DELAY_REQ:
++	case HWTSTAMP_FILTER_PTP_V2_L2_EVENT:
++	case HWTSTAMP_FILTER_PTP_V2_L2_SYNC:
++	case HWTSTAMP_FILTER_PTP_V2_L2_DELAY_REQ:
++	case HWTSTAMP_FILTER_PTP_V2_EVENT:
++	case HWTSTAMP_FILTER_PTP_V2_SYNC:
++	case HWTSTAMP_FILTER_PTP_V2_DELAY_REQ:
++	case HWTSTAMP_FILTER_ALL:
++		/*
++		 * The PL block captures every PTP frame on the GMII bus;
++		 * finer filtering is left to the stack and to ptp4l.
++		 */
++		priv->hwts_rx_en = 1;
++		config.rx_filter = HWTSTAMP_FILTER_ALL;
++		break;
++	default:
++		return -ERANGE;
++	}
++
++	if (copy_to_user(ifr->ifr_data, &config, sizeof(config)))
++		return -EFAULT;
++
++	netdev_info(priv->dev, "PL PTP hwtstamp: tx_en=%d rx_en=%d\n",
++		    priv->hwts_tx_en, priv->hwts_rx_en);
++
++	return 0;
++}
++
+ static int stmmac_hwtstamp_ioctl(struct net_device *dev, struct ifreq *ifr)
+ {
+ 	struct stmmac_priv *priv = netdev_priv(dev);
+@@ -528,6 +849,9 @@
+ 	u32 value = 0;
+ 	u32 sec_inc;
+ 
++	if (priv->plat->has_pl_ptp)
++		return stmmac_pl_ptp_hwtstamp_ioctl(priv, ifr);
++
+ 	if (!(priv->dma_cap.time_stamp || priv->adv_ts)) {
+ 		netdev_alert(priv->dev, "No support for HW time stamping\n");
+ 		priv->hwts_tx_en = 0;
+@@ -737,8 +1061,53 @@
+  * This is done by looking at the HW cap. register.
+  * This function also registers the ptp driver.
+  */
++/*
++ * stmmac_pl_ptp_init - attach the PL PTP block as timestamp backend
++ *
++ * The GMAC's own PTP registers are not used on this path: the PL block
++ * timestamps PTP frames on the GMII bus and registers the PHC itself.
++ * We only need to record that the hardware clock lives outside stmmac.
++ */
++static int stmmac_pl_ptp_init(struct stmmac_priv *priv)
++{
++	int phc_index;
++
++	priv->adv_ts = 0;
++	priv->hwts_tx_en = 0;
++	priv->hwts_rx_en = 0;
++	priv->pl_ptp_rx_pos = 0;
++	priv->pl_ptp_tx_pos = 0;
++	memset(priv->pl_ptp_rx_cache, 0, sizeof(priv->pl_ptp_rx_cache));
++	memset(priv->pl_ptp_tx_cache, 0, sizeof(priv->pl_ptp_tx_cache));
++
++	if (!pl_ptp_kernel_ready()) {
++		netdev_warn(priv->dev,
++			    "PL PTP backend not probed yet, hardware timestamps disabled\n");
++		return -ENODEV;
++	}
++
++	netdev_info(priv->dev,
++		    "PL PTP build tag %s (built-in, no debug prints)\n",
++		    "20261126-rc1");
++
++	phc_index = pl_ptp_kernel_get_phc_index();
++	if (phc_index < 0) {
++		netdev_err(priv->dev, "PL PTP backend not ready: %d\n",
++			   phc_index);
++		return phc_index;
++	}
++
++	netdev_info(priv->dev, "using PL PTP backend, PHC index %d\n",
++		    phc_index);
++
++	return 0;
++}
++
+ static int stmmac_init_ptp(struct stmmac_priv *priv)
+ {
++	if (priv->plat->has_pl_ptp)
++		return stmmac_pl_ptp_init(priv);
++
+ 	if (!(priv->dma_cap.time_stamp || priv->dma_cap.atime_stamp))
+ 		return -EOPNOTSUPP;
+ 
+@@ -2912,9 +3281,9 @@
+ 		     priv->hwts_tx_en)) {
+ 		/* declare that device is doing timestamping */
+ 		skb_shinfo(skb)->tx_flags |= SKBTX_IN_PROGRESS;
+-		priv->hw->desc->enable_tx_timestamp(first);
+-	}
+-
++		if (!priv->plat->has_pl_ptp)
++			priv->hw->desc->enable_tx_timestamp(first);
++	}
+ 	/* Complete the first descriptor before granting the DMA */
+ 	priv->hw->desc->prepare_tso_tx_desc(first, 1,
+ 			proto_hdr_len,
+@@ -3149,7 +3518,8 @@
+ 			     priv->hwts_tx_en)) {
+ 			/* declare that device is doing timestamping */
+ 			skb_shinfo(skb)->tx_flags |= SKBTX_IN_PROGRESS;
+-			priv->hw->desc->enable_tx_timestamp(first);
++			if (!priv->plat->has_pl_ptp)
++				priv->hw->desc->enable_tx_timestamp(first);
+ 		}
+ 
+ 		/* Prepare the first descriptor setting the OWN bit too */
+@@ -4107,6 +4477,14 @@
+ 	int ret = 0;
+ 	u32 queue;
+ 
++	/*
++	 * Do NOT return -EPROBE_DEFER here. stmmac registers its netdev from
++	 * probe(), so deferring e0047000 lets e0049000 register first and
++	 * swaps the eth0/eth1 names. Readiness is checked in
++	 * stmmac_pl_ptp_init() instead, which runs at ndo_open time, long
++	 * after all built-in drivers have probed.
++	 */
++
+ 	ndev = alloc_etherdev_mqs(sizeof(struct stmmac_priv),
+ 				  MTL_MAX_TX_QUEUES,
+ 				  MTL_MAX_RX_QUEUES);
+@@ -4219,6 +4597,7 @@
+ 	}
+ 
+ 	spin_lock_init(&priv->lock);
++	spin_lock_init(&priv->pl_ptp_lock);
+ 
+ 	/* If a specific clk_csr value is passed from the platform
+ 	 * this means that the CSR Clock Range selection cannot be

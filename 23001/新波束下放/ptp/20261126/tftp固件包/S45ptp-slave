@@ -1,0 +1,118 @@
+#!/bin/sh
+#
+# FMQL7045 PTP 从时钟（slave）自启动
+#
+# 安装：
+#   cp S45ptp-slave /etc/init.d/S45ptp
+#   chmod +x /etc/init.d/S45ptp
+#
+# 依赖：S40ptpnet 已把 PL 网口配好（本脚本按 MAC 找口，不依赖名字）
+#
+# 用法：
+#   /etc/init.d/S45ptp start
+#   /etc/init.d/S45ptp stop
+#   /etc/init.d/S45ptp restart
+#   /etc/init.d/S45ptp status
+
+MAC=00:01:02:03:04:07
+ROLE_CN="从时钟"
+CFG=slave.cfg
+PTPDIR=/ptp/ptp4l
+LOG=/tmp/ptp.log
+MAXBYTES=8388608
+
+log() {
+	echo "S45ptp: $*" >&2
+	echo "$(date '+%Y-%m-%d %H:%M:%S') S45ptp: $*" >> "$LOG" 2>/dev/null
+}
+
+rotate() {
+	[ -f "$LOG" ] || return 0
+	size=$(wc -c < "$LOG" 2>/dev/null)
+	[ -n "$size" ] || return 0
+	if [ "$size" -gt "$MAXBYTES" ]; then
+		mv -f "$LOG" "$LOG.1" 2>/dev/null
+		log "日志超过 $MAXBYTES 字节，已轮转为 $LOG.1"
+	fi
+}
+
+find_dev() {
+	for n in /sys/class/net/eth*; do
+		[ -e "$n" ] || continue
+		if [ "$(cat "$n/address" 2>/dev/null)" = "$MAC" ]; then
+			basename "$n"
+			return 0
+		fi
+	done
+	return 1
+}
+
+start() {
+	rotate
+
+	DEV=$(find_dev) || {
+		log "找不到 MAC=$MAC 的网口，ptp4l 未启动"
+		return 1
+	}
+
+	if [ ! -x "$PTPDIR/ptp4l" ]; then
+		log "$PTPDIR/ptp4l 不存在或不可执行"
+		return 1
+	fi
+	if [ ! -f "$PTPDIR/$CFG" ]; then
+		log "$PTPDIR/$CFG 不存在"
+		return 1
+	fi
+
+	pkill ptp4l 2>/dev/null
+	sleep 1
+
+	ip link set "$DEV" up
+	ip link set "$DEV" allmulticast on
+
+	echo "===== $(date '+%Y-%m-%d %H:%M:%S') 启动 ptp4l（$ROLE_CN）=====" >> "$LOG"
+	cd "$PTPDIR" || return 1
+	./ptp4l -i "$DEV" -m -H -2 -f "$CFG" >> "$LOG" 2>&1 &
+
+	sleep 3
+	if pgrep ptp4l > /dev/null 2>&1; then
+		log "ptp4l 已启动：$DEV ($MAC) 配置 $CFG"
+	else
+		log "ptp4l 启动失败，请查看 $LOG"
+		return 1
+	fi
+}
+
+stop() {
+	if pgrep ptp4l > /dev/null 2>&1; then
+		pkill ptp4l 2>/dev/null
+		sleep 1
+		log "ptp4l 已停止"
+	else
+		log "ptp4l 本来就没在运行"
+	fi
+}
+
+status() {
+	if pgrep ptp4l > /dev/null 2>&1; then
+		echo "ptp4l 运行中："
+		pgrep -a ptp4l
+		echo "--- 最近 5 条同步数据 ---"
+		grep "master offset" "$LOG" 2>/dev/null | tail -5
+	else
+		echo "ptp4l 未运行"
+	fi
+}
+
+case "$1" in
+start)   start   ;;
+stop)    stop    ;;
+restart) stop; sleep 1; start ;;
+status)  status  ;;
+*)
+	echo "用法: $0 {start|stop|restart|status}"
+	exit 1
+	;;
+esac
+
+exit 0

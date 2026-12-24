@@ -1,0 +1,28 @@
+/ {
+	/*
+	 * 这是 PS 侧 Linux 驱动对应的 PL 硬件节点。
+	 *
+	 * 请把本节点合并到实际编译目标 DTB 的 DTS 源文件中。
+	 *
+	 * 启用本驱动后，不要再用 generic-uio 描述相同地址范围，
+	 * 否则两个驱动会竞争同一组 AXI-Lite 寄存器。
+	 *
+	 * 以下地址和 4 KiB 地址空间需与 PL 地址分配一致：
+	 *   RX：0x43C40000
+	 *   TX：0x43C50000
+	 *   CTRL：0x43C60000，1009 版 FPGA 实际接口，无中断
+	 *
+	 * 如果 Vivado Address Editor 中地址发生变化，必须以硬件导出
+	 * 的地址为准，同时修改这里的 reg。
+	 */
+	pl_ptp: ptp-gmii-monitor@43c40000 {
+		compatible = "fmsh,pl-ptp";
+		reg = <0x43c40000 0x1000>,
+		      <0x43c50000 0x1000>,
+		      <0x43c60000 0x1000>;
+		reg-names = "rx", "tx", "ctrl";
+
+		max-adjust-ppb = <50000>; /* 50 ppm；须与 PL 可实现的范围一致 */
+		status = "okay";
+	};
+};

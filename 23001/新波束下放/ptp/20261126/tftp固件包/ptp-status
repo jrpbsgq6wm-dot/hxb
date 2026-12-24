@@ -1,0 +1,98 @@
+#!/bin/sh
+#
+# 查看 FMQL7045 PTP 当前状态
+#
+# 用法：
+#   ./ptp-status              用默认日志 /tmp/ptp.log
+#   ./ptp-status <日志路径>    指定日志
+#
+# 安装：放到 /ptp 下，chmod +x ptp-status
+
+LOG=${1:-/tmp/ptp.log}
+DEV=eth0
+
+MAC=$(cat /sys/class/net/$DEV/address 2>/dev/null)
+
+echo "========== PTP 状态 =========="
+echo "时间     : $(date '+%Y-%m-%d %H:%M:%S')"
+echo "网口     : $DEV   MAC=$MAC"
+
+case "$MAC" in
+00:01:02:03:04:05) role="主时钟 (master)" ;;
+00:01:02:03:04:07) role="从时钟 (slave)" ;;
+*)                 role="未知（检查 MAC）" ;;
+esac
+echo "角色     : $role"
+
+carrier=$(cat /sys/class/net/$DEV/carrier 2>/dev/null)
+echo "链路     : carrier=${carrier:-?}"
+
+if ip link show "$DEV" 2>/dev/null | grep -q ALLMULTI; then
+	echo "组播     : ALLMULTI 已开"
+else
+	echo "组播     : ⚠️ ALLMULTI 未开（会收不到 PTP 报文）"
+fi
+
+echo ""
+echo "---------- 进程 ----------"
+if pgrep ptp4l > /dev/null 2>&1; then
+	pgrep -a ptp4l
+else
+	echo "⚠️ ptp4l 未运行"
+fi
+
+if [ ! -f "$LOG" ]; then
+	echo ""
+	echo "⚠️ 日志不存在：$LOG"
+	exit 0
+fi
+
+echo ""
+echo "---------- 端口状态 ----------"
+st=$(grep -oE "to (SLAVE|MASTER|FAULTY|LISTENING|UNCALIBRATED|PASSIVE|INITIALIZING)" "$LOG" 2>/dev/null | tail -1)
+if [ -n "$st" ]; then
+	echo "最近一次 : $st"
+else
+	echo "最近一次 : （无记录）"
+fi
+
+echo ""
+echo "---------- 最近 3 条同步数据 ----------"
+grep "master offset" "$LOG" 2>/dev/null | tail -3
+
+echo ""
+echo "---------- 最近 60 秒统计 ----------"
+grep "master offset" "$LOG" 2>/dev/null | tail -60 | awk '
+{
+	a[n++] = $4
+	s += $4
+}
+END {
+	if (n == 0) {
+		print "（无数据）"
+		exit
+	}
+	m = s / n
+	for (i = 0; i < n; i++) {
+		d = a[i] - m
+		v += d * d
+	}
+	mn = a[0]
+	mx = a[0]
+	for (i = 1; i < n; i++) {
+		if (a[i] < mn) mn = a[i]
+		if (a[i] > mx) mx = a[i]
+	}
+	printf "样本 %d 个\n", n
+	printf "均值 %.0f ns\n", m
+	printf "范围 %d ~ %d ns\n", mn, mx
+	printf "跨度 %d ns\n", mx - mn
+	printf "标准差 %.0f ns\n", sqrt(v / n)
+}'
+
+echo ""
+echo "---------- 异常计数 ----------"
+printf "FAULTY   : %s\n" "$(grep -c FAULTY "$LOG" 2>/dev/null)"
+printf "时间戳超时: %s\n" "$(grep -ciE 'timed out|without timestamp' "$LOG" 2>/dev/null)"
+
+exit 0
