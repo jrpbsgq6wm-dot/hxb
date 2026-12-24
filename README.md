@@ -11,6 +11,7 @@
 | cubeame | [cubeame/](cubeame/README.md) | CUBEAM 项目源码、通信协议和固件包 |
 | svs | [svs/](svs/README.md) | SVS 源码和数据传输协议 |
 | geo200 | [geo200/](geo200/README.md) | geo200 源码及配套固件包 |
+| AUV | [AUV/](AUV/README.md) | AUV 多版固件、TFTP 文件和升级脚本 |
 
 ## 仓库信息
 
