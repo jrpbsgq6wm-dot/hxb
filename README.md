@@ -10,6 +10,7 @@
 | 23001 | [23001/](23001/README.md) | 23001 干端/湿端源码、文档和固件 |
 | cubeame | [cubeame/](cubeame/README.md) | CUBEAM 项目源码、通信协议和固件包 |
 | svs | [svs/](svs/README.md) | SVS 源码和数据传输协议 |
+| geo200 | [geo200/](geo200/README.md) | geo200 源码及配套固件包 |
 
 ## 仓库信息
 
@@ -21,6 +22,6 @@
 
 ## 4070 固件恢复
 
-4070 的两个发行 ZIP 以分卷形式保存。克隆仓库后，在仓库根目录运行以下 PowerShell 命令，即可重建 ZIP 并校验 SHA-256：
+4070 的两个发行 ZIP 以分卷形式保存。克隆后在仓库根目录运行以下 PowerShell 命令，即可重建 ZIP 并校验 SHA-256：
 
 <code>powershell -File 4070/发行固件包/恢复固件包.ps1</code>
