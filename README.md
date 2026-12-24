@@ -8,6 +8,7 @@
 | 2040s | [2040s/](2040s/README.md) | 2040s 干端/湿端源码、协议文档和固件包 |
 | 4070 | [4070/](4070/README.md) | 4070 源码、协议文档和发行固件包 |
 | 23001 | [23001/](23001/README.md) | 23001 干端/湿端源码、文档和固件 |
+| 2400 | [2400/](2400/README.md) | [源码](2400/源码/)（beam.c、beam.h） |
 | cubeame | [cubeame/](cubeame/README.md) | CUBEAM 项目源码、通信协议和固件包 |
 | svs | [svs/](svs/README.md) | SVS 源码和数据传输协议 |
 | geo200 | [geo200/](geo200/README.md) | geo200 源码及配套固件包 |
